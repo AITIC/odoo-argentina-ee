@@ -1,6 +1,7 @@
 from odoo import models, fields, api, _
 from odoo.addons.l10n_ar_edi.models.account_move import WS_DATE_FORMAT
 from odoo.exceptions import UserError
+from odoo.tools import float_repr, float_round
 
 
 class AccountMove(models.Model):
@@ -111,6 +112,59 @@ class AccountMove(models.Model):
             res.update({'Permisos': ArrayOfPermisions(permisos) if permisos else None})
             res.update({'Permiso_existente': permiso_existente})
         return res
+
+    def _get_line_details(self):
+        details = super()._get_line_details()
+        if self.journal_id.l10n_ar_afip_ws != 'wsfex' or self.l10n_latam_document_type_id.code != '19':
+            return details
+
+        internal_tax_ids = set(self.line_ids.tax_line_id.filtered(
+            lambda tax: tax.tax_group_id.l10n_ar_tribute_afip_code == '04'
+        ).ids)
+        if not internal_tax_ids:
+            return details
+
+        # Allocate the recorded tax amounts, including any document-level rounding, to the invoice lines.
+        tax_details = self._prepare_invoice_aggregated_taxes(
+            filter_tax_values_to_apply=lambda _base_line, values: (
+                values['tax_repartition_line'].tax_id.id in internal_tax_ids
+            ),
+        )['tax_details_per_record']
+        lines = self.invoice_line_ids.filtered(lambda line: line.display_type not in ('line_section', 'line_note'))
+        for line, item in zip(lines, details):
+            internal_tax_amount = tax_details.get(line, {}).get('tax_amount_currency', 0.0)
+            if not internal_tax_amount:
+                continue
+
+            item_total = float_round(line.price_subtotal + internal_tax_amount, precision_digits=2)
+            item['Pro_total_item'] = float_repr(item_total, precision_digits=2)
+            if item['Pro_umed'] in ('0', '00', '97', '99') or not item['Pro_qty']:
+                continue
+
+            undiscounted_total = item_total
+            if line.discount > 0:
+                taxes_before_discount = line.tax_ids.compute_all(
+                    line.price_unit,
+                    currency=line.currency_id,
+                    quantity=line.quantity,
+                    product=line.product_id,
+                    partner=line.partner_id,
+                    is_refund=line.is_refund,
+                )
+                internal_tax_before_discount = sum(
+                    tax['amount'] for tax in taxes_before_discount['taxes'] if tax['id'] in internal_tax_ids
+                )
+                undiscounted_total = max(
+                    taxes_before_discount['total_excluded'] + internal_tax_before_discount, item_total,
+                )
+
+            # WSFEX checks quantity × unit price minus bonus against the item total.
+            unit_price = float_repr(undiscounted_total / item['Pro_qty'], precision_digits=6)
+            item['Pro_precio_uni'] = unit_price
+            bonus = float(unit_price) * item['Pro_qty'] - item_total if line.discount > 0 else 0.0
+            item['Pro_bonificacion'] = float_repr(max(bonus, 0.0), precision_digits=6)
+
+        return details
 
     def check_valid_boarding_permission(self):
         """ This method is used to verify that the Permisos de embarque entered on the export invoice are valid. Receives the authentication credentials, cuit of the represented user, código de despacho and destination country and verifies their existence in the base de datos aduanera. """
